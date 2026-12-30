@@ -53,3 +53,18 @@ jobs:
           msrv=$(cargo metadata --no-deps --format-version 1 | jq -er '.packages[0].rust_version')
           rustup toolchain install "$msrv" --profile minimal
           cargo +"$msrv" test
+
+  miri:
+    name: Check for undefined behavior with Miri
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-12-17
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust nightly with Miri
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component miri,rust-src
+      - name: Test under Miri
+        run: cargo miri test

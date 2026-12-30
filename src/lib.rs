@@ -1345,9 +1345,11 @@ mod tests {
         let white_rgb2 = YUV444_bt601_toRGB(white_yuv.Y, white_yuv.U, white_yuv.V);
         assert_eq!(white_rgb, white_rgb2);
 
-        for r in 0..255 {
-            for g in 0..255 {
-                for b in 0..255 {
+        // Sample the color cube under Miri to keep interpreter time bounded.
+        let step = if cfg!(miri) { 63 } else { 1 };
+        for r in (0..255).step_by(step) {
+            for g in (0..255).step_by(step) {
+                for b in (0..255).step_by(step) {
                     let expected = RGB888 { R: r, G: g, B: b };
                     let yuv = RGB888toYUV444_bt601_full_swing(expected.R, expected.G, expected.B);
                     let actual = YUV444_bt601_toRGB(yuv.Y, yuv.U, yuv.V);
