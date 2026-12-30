@@ -290,6 +290,12 @@ where
 {
     let dest_stride = dest_rgb.stride();
 
+    // RasterMut asserts nonzero dimensions before the demosaicer can
+    // report its usual resolution error.
+    if frame.width() == 0 || frame.height() == 0 {
+        return Err(wang_debayer::BayerError::WrongResolution.into());
+    }
+
     if frame.stride() != frame.width() as usize {
         return Err(Error::UnimplementedRoiWidthConversion);
     }
@@ -1624,5 +1630,21 @@ mod tests {
         convert_into(&src, &mut view)?;
         assert_eq!(buf, [0, 0, 77, 77, 0, 0, 77, 77, 128, 128]);
         Ok(())
+    }
+
+    #[test]
+    fn empty_bayer_returns_wrong_resolution() {
+        use formats::pixel_format::BayerRG8;
+        for (w, h) in [(0, 0), (0, 4), (4, 0)] {
+            let frame = OImage::<BayerRG8>::zeros(w, h, w as usize).unwrap();
+            assert!(matches!(
+                convert_ref::<_, RGB8>(&frame),
+                Err(Error::Bayer(wang_debayer::BayerError::WrongResolution))
+            ));
+            assert!(matches!(
+                convert_ref::<_, Mono8>(&frame),
+                Err(Error::Bayer(wang_debayer::BayerError::WrongResolution))
+            ));
+        }
     }
 }
