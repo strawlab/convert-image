@@ -56,19 +56,17 @@ pub enum Error {
 }
 
 #[inline]
-const fn calc_min_stride(w: u32, pixfmt: PixFmt) -> usize {
-    w as usize * pixfmt.bits_per_pixel() as usize / 8
+fn packed_stride(width: u32, fmt: PixFmt) -> Result<usize> {
+    // The bit count may exceed usize even when the byte count fits.
+    usize::try_from(u64::from(width) * u64::from(fmt.bits_per_pixel()) / 8)
+        .map_err(|_| Error::InvalidAllocatedBufferStride)
 }
 
-#[inline]
-const fn calc_min_buf_size(w: u32, h: u32, stride: usize, pixfmt: PixFmt) -> usize {
-    if h == 0 {
-        return 0;
-    }
-    let all_but_last = (h - 1) as usize * stride;
-    let last = calc_min_stride(w, pixfmt);
-    debug_assert!(stride >= last);
-    all_but_last + last
+fn allocate_packed<F: PixelFormat>(width: u32, height: u32) -> Result<OImage<F>> {
+    let fmt = formats::pixel_format::pixfmt::<F>().unwrap();
+    let stride = packed_stride(width, fmt)?;
+    // OImage checks both the total length and the maximum slice size.
+    OImage::zeros(width, height, stride).ok_or(Error::InvalidAllocatedBufferSize)
 }
 
 #[allow(non_camel_case_types)]
@@ -177,10 +175,10 @@ pub fn image_to_rgb8(
 ) -> Result<impl OwnedImageStride<formats::pixel_format::RGB8>> {
     let rgb = input.to_rgb8();
     let (width, height) = rgb.dimensions();
-    let stride = width as usize * 3;
+    let stride = packed_stride(width, PixFmt::RGB8)?;
     let data = rgb.into_vec();
 
-    Ok(OImage::new(width, height, stride, data).unwrap())
+    OImage::new(width, height, stride, data).ok_or(Error::InvalidAllocatedBufferSize)
 }
 
 /// Copy an YUV422 input image to a pre-allocated RGB8 buffer.
@@ -198,18 +196,17 @@ fn yuv422_into_rgb(
     }
 
     // The destination must be at least this large per row.
-    let min_stride = src_yuv422.width() as usize * PixFmt::RGB8.bits_per_pixel() as usize / 8;
+    let min_stride = packed_stride(src_yuv422.width(), PixFmt::RGB8)?;
     if dest_rgb.stride() < min_stride {
         return Err(Error::InvalidAllocatedBufferStride);
     }
 
-    let w = src_yuv422.width() as usize;
     for (src_row, dest_row) in src_yuv422
         .rowchunks_exact()
         .zip(dest_rgb.rowchunks_exact_mut())
     {
-        let (dest_pixpairs, _) = dest_row[..(w * 3)].as_chunks_mut::<6>();
-        let (src_pixpairs, _) = src_row[..w * 2].as_chunks::<4>();
+        let (dest_pixpairs, _) = dest_row.as_chunks_mut::<6>();
+        let (src_pixpairs, _) = src_row.as_chunks::<4>();
         for (result_chunk, yuv422_pixpair) in dest_pixpairs.iter_mut().zip(src_pixpairs) {
             let u = yuv422_pixpair[0];
             let y1 = yuv422_pixpair[1];
@@ -253,7 +250,7 @@ where
     match &frame {
         SupportedEncoding::Mono(mono) => {
             for (dest_row, src_row) in dest.rowchunks_exact_mut().zip(mono.rowchunks_exact()) {
-                let (dest_pixels, _) = dest_row[..(w * 3)].as_chunks_mut::<3>();
+                let (dest_pixels, _) = dest_row.as_chunks_mut::<3>();
                 for (dest_pixel, src_pixel) in dest_pixels.iter_mut().zip(&src_row[..w]) {
                     let yuv = YUV444 {
                         Y: *src_pixel,
@@ -268,8 +265,8 @@ where
         }
         SupportedEncoding::Rgb(rgb) => {
             for (dest_row, src_row) in dest.rowchunks_exact_mut().zip(rgb.rowchunks_exact()) {
-                let (dest_pixels, _) = dest_row[..(w * 3)].as_chunks_mut::<3>();
-                let (src_pixels, _) = src_row[..(w * 3)].as_chunks::<3>();
+                let (dest_pixels, _) = dest_row.as_chunks_mut::<3>();
+                let (src_pixels, _) = src_row.as_chunks::<3>();
                 for (dest_pixel, src_pixel) in dest_pixels.iter_mut().zip(src_pixels) {
                     let yuv =
                         RGB888toYUV444_bt601_full_swing(src_pixel[0], src_pixel[1], src_pixel[2]);
@@ -298,7 +295,7 @@ where
     }
 
     // The debayer code expects exactly this stride.
-    let expected_stride = frame.width() as usize * PixFmt::RGB8.bits_per_pixel() as usize / 8;
+    let expected_stride = packed_stride(frame.width(), PixFmt::RGB8)?;
     if dest_stride != expected_stride {
         return Err(Error::InvalidAllocatedBufferStride);
     }
@@ -345,14 +342,14 @@ fn mono8_into_rgb8(
 ) -> Result<()> {
     let dest_stride = dest_rgb.stride();
     // The destination must be at least this large per row.
-    let min_stride = src.width() as usize * PixFmt::RGB8.bits_per_pixel() as usize / 8;
+    let min_stride = packed_stride(src.width(), PixFmt::RGB8)?;
     if dest_stride < min_stride {
         return Err(Error::InvalidAllocatedBufferStride);
     }
 
     let w = src.width() as usize;
     for (src_row, dest_row) in src.rowchunks_exact().zip(dest_rgb.rowchunks_exact_mut()) {
-        let (dest_pixels, _) = dest_row[..(w * 3)].as_chunks_mut::<3>();
+        let (dest_pixels, _) = dest_row.as_chunks_mut::<3>();
         for (dest_pix, src_pix) in dest_pixels.iter_mut().zip(&src_row[..w]) {
             dest_pix[0] = *src_pix;
             dest_pix[1] = *src_pix;
@@ -370,15 +367,14 @@ fn rgba_into_rgb(
     let dest_stride = dest.stride();
 
     // The destination must be at least this large per row.
-    let min_stride = frame.width() as usize * PixFmt::RGB8.bits_per_pixel() as usize / 8;
+    let min_stride = packed_stride(frame.width(), PixFmt::RGB8)?;
     if dest_stride < min_stride {
         return Err(Error::InvalidAllocatedBufferStride);
     }
 
-    let w = frame.width() as usize;
     for (src_row, dest_row) in frame.rowchunks_exact().zip(dest.rowchunks_exact_mut()) {
-        let (dest_pixels, _) = dest_row[..(w * 3)].as_chunks_mut::<3>();
-        let (src_pixels, _) = src_row[..(w * 4)].as_chunks::<4>();
+        let (dest_pixels, _) = dest_row.as_chunks_mut::<3>();
+        let (src_pixels, _) = src_row.as_chunks::<4>();
         for (dest_pix, src_pix) in dest_pixels.iter_mut().zip(src_pixels) {
             dest_pix[0] = src_pix[0];
             dest_pix[1] = src_pix[1];
@@ -398,14 +394,13 @@ fn rgb8_into_mono8(
         return Err(Error::InvalidAllocatedBufferSize);
     }
 
-    let w = frame.width() as usize;
     for (src_row, dest_row) in frame.rowchunks_exact().zip(dest.rowchunks_exact_mut()) {
-        let (src_pixels, _) = src_row[..w * 3].as_chunks::<3>();
+        let (src_pixels, _) = src_row.as_chunks::<3>();
         let y_iter = src_pixels
             .iter()
             .map(|rgb| RGB888toY4_bt601_full_swing(rgb[0], rgb[1], rgb[2]));
 
-        let dest_iter = dest_row[0..w].iter_mut();
+        let dest_iter = dest_row.iter_mut();
 
         for (ydest, y) in dest_iter.zip(y_iter) {
             *ydest = y;
@@ -424,12 +419,11 @@ fn yuv444_into_mono8(
         return Err(Error::InvalidAllocatedBufferSize);
     }
 
-    let w = frame.width() as usize;
     for (src_row, dest_row) in frame.rowchunks_exact().zip(dest.rowchunks_exact_mut()) {
-        let (src_pixels, _) = src_row[..w * 3].as_chunks::<3>();
+        let (src_pixels, _) = src_row.as_chunks::<3>();
         let y_iter = src_pixels.iter().map(|yuv444| yuv444[0]);
 
-        let dest_iter = dest_row[0..w].iter_mut();
+        let dest_iter = dest_row.iter_mut();
 
         for (ydest, y) in dest_iter.zip(y_iter) {
             *ydest = y;
@@ -445,28 +439,18 @@ where
     FMT: PixelFormat,
 {
     let fmt = machine_vision_formats::pixel_format::pixfmt::<FMT>().unwrap();
-    let bytes_per_pixel = fmt.bits_per_pixel() as usize / 8;
-    let dest_stride = frame.width() as usize * bytes_per_pixel;
-    if dest_stride == frame.stride() {
-        Ok(CowImage::Borrowed(force_pixel_format_ref(frame)))
-    } else {
-        if frame.stride() < dest_stride {
-            return Err(Error::InvalidAllocatedBufferStride);
-        }
-        // allocate output
-        let mut dest_buf = vec![0u8; frame.height() as usize * dest_stride];
-        // trim input slice to height
-        frame
-            .rowchunks_exact()
-            .zip(dest_buf.chunks_exact_mut(dest_stride))
-            .for_each(|(src_row_full, dest_row)| {
-                dest_row[..dest_stride].copy_from_slice(&src_row_full[..dest_stride]);
-            });
-        // Return the new buffer as a new image.
-        Ok(CowImage::Owned(
-            OImage::new(frame.width(), frame.height(), dest_stride, dest_buf).unwrap(),
-        ))
+    let stride = packed_stride(frame.width(), fmt)?;
+    if frame.stride() < stride {
+        return Err(Error::InvalidAllocatedBufferStride);
     }
+    if frame.stride() == stride {
+        return Ok(CowImage::Borrowed(force_pixel_format_ref(frame)));
+    }
+    let mut dest = allocate_packed::<FMT>(frame.width(), frame.height())?;
+    for (src, dst) in frame.rowchunks_exact().zip(dest.rowchunks_exact_mut()) {
+        dst.copy_from_slice(src);
+    }
+    Ok(CowImage::Owned(dest))
 }
 
 /// Force interpretation of data from frame into another pixel_format.
@@ -578,18 +562,15 @@ where
         let height = source.height();
         let stride = source.stride();
         let buf: Vec<u8> = source.into();
-        let dest = OImage::new(width, height, stride, buf).unwrap();
+        let dest =
+            OImage::new(width, height, stride, buf).ok_or(Error::InvalidAllocatedBufferSize)?;
         return Ok(CowImage::Owned(dest));
     }
 
     refuse_new_nv12(src_fmt, dest_fmt)?;
 
     // Allocate minimal size buffer for new image.
-    let dest_min_stride = dest_fmt.bits_per_pixel() as usize * source.width() as usize / 8;
-    let dest_size = source.height() as usize * dest_min_stride;
-    let image_data = vec![0u8; dest_size];
-    let mut dest =
-        OImage::new(source.width(), source.height(), dest_min_stride, image_data).unwrap();
+    let mut dest = allocate_packed::<DEST>(source.width(), source.height())?;
 
     // Fill the new buffer.
     convert_into(&source, &mut dest)?;
@@ -629,10 +610,7 @@ where
     refuse_new_nv12(src_fmt, dest_fmt)?;
 
     // Allocate minimal size buffer for new image.
-    let dest_stride = calc_min_stride(source.width(), dest_fmt);
-    let dest_size = calc_min_buf_size(source.width(), source.height(), dest_stride, dest_fmt);
-    let image_data = vec![0u8; dest_size];
-    let mut dest = OImage::new(source.width(), source.height(), dest_stride, image_data).unwrap();
+    let mut dest = allocate_packed::<DEST>(source.width(), source.height())?;
 
     // Fill the new buffer.
     convert_into(source, &mut dest)?;
@@ -685,11 +663,8 @@ where
 
     // If format does not change, copy the data row-by-row to respect strides.
     if src_fmt == dest_fmt {
-        use itertools::izip;
-        let dest_stride = calc_min_stride(source.width(), dest_fmt);
-        for (src_row, dest_row) in izip![source.rowchunks_exact(), dest.rowchunks_exact_mut(),] {
-            debug_assert_eq!(src_row.len(), dest_stride);
-            dest_row[..dest_stride].copy_from_slice(src_row);
+        for (src_row, dest_row) in source.rowchunks_exact().zip(dest.rowchunks_exact_mut()) {
+            dest_row.copy_from_slice(src_row);
         }
         return Ok(());
     }
@@ -702,7 +677,7 @@ where
                 dest.stride(),
                 dest.buffer_mut_ref().data,
             )
-            .unwrap();
+            .ok_or(Error::InvalidAllocatedBufferSize)?;
             // Convert to RGB8..
             match src_fmt {
                 formats::pixel_format::PixFmt::BayerRG8
@@ -743,7 +718,7 @@ where
                 dest.stride(),
                 dest.buffer_mut_ref().data,
             )
-            .unwrap();
+            .ok_or(Error::InvalidAllocatedBufferSize)?;
 
             // Convert to Mono8..
             match src_fmt {
@@ -767,12 +742,7 @@ where
                 | formats::pixel_format::PixFmt::BayerBG8 => {
                     // .. from bayer.
                     // Convert Bayer first to RGB
-                    let width: usize = source.width().try_into().unwrap();
-                    let height: usize = source.height().try_into().unwrap();
-                    let stride = width * 3;
-                    let rgb_buf = &mut vec![0u8; stride * height];
-                    let mut tmp_rgb =
-                        ImageRefMut::new(source.width(), source.height(), stride, rgb_buf).unwrap();
+                    let mut tmp_rgb = allocate_packed::<RGB8>(source.width(), source.height())?;
                     // The bayer code requires no padding in the input image.
                     let exact_stride = remove_padding(source)?;
                     bayer_into_rgb(&exact_stride, &mut tmp_rgb)?;
@@ -986,46 +956,40 @@ where
     if frame.width() == 0 || frame.height() == 0 {
         return to_rgb8_or_mono8(frame).map(|_| ());
     }
-    let frame = to_rgb8_or_mono8(frame)?;
-
     let (width, height) = (frame.width() as usize, frame.height() as usize);
-    // A row of chroma holds a U and a V for every two pixels.
-    let chroma_row_len = width;
-    if dest_stride < chroma_row_len {
+    if dest_stride < width {
         return Err(Error::InvalidAllocatedBufferStride);
     }
-    let luma_size = height * dest_stride;
-    let chroma_size = match height / 2 {
-        0 => 0,
-        chroma_rows => (chroma_rows - 1) * dest_stride + chroma_row_len,
-    };
-    if dest.data.len() < luma_size + chroma_size {
-        return Err(Error::InvalidAllocatedBufferSize);
-    }
-
-    let (nv12_luma, nv12_chroma) = dest.data.split_at_mut(luma_size);
+    // Full luma pitch, then chroma rows without requiring final padding.
+    let luma_size = height
+        .checked_mul(dest_stride)
+        .ok_or(Error::InvalidAllocatedBufferSize)?;
+    let (nv12_luma, nv12_chroma) = dest
+        .data
+        .split_at_mut_checked(luma_size)
+        .ok_or(Error::InvalidAllocatedBufferSize)?;
+    let chroma_size = (height / 2 - 1)
+        .checked_mul(dest_stride)
+        .and_then(|offset| offset.checked_add(width))
+        .ok_or(Error::InvalidAllocatedBufferSize)?;
+    let nv12_chroma = nv12_chroma
+        .get_mut(..chroma_size)
+        .ok_or(Error::InvalidAllocatedBufferSize)?;
+    let frame = to_rgb8_or_mono8(frame)?;
 
     match &frame {
         SupportedEncoding::Mono(frame) => {
-            // ported from convertYUVpitchtoNV12 in NvEncoder.cpp
-            let w = frame.width() as usize;
-            for y in 0..frame.height() as usize {
-                let start = dest_stride * y;
-                let src = frame.stride() * y;
-                nv12_luma[start..(start + w)].copy_from_slice(&frame.image_data()[src..(src + w)]);
+            for (dst, src) in nv12_luma
+                .chunks_exact_mut(dest_stride)
+                .zip(frame.rowchunks_exact())
+            {
+                dst[..width].copy_from_slice(src);
             }
-
-            for y in 0..(frame.height() as usize / 2) {
-                let start = dest_stride * y;
-                for x in (0..frame.width() as usize).step_by(2) {
-                    nv12_chroma[start + x] = 128u8;
-                    nv12_chroma[start + (x + 1)] = 128u8;
-                }
+            for row in nv12_chroma.chunks_mut(dest_stride) {
+                row[..width].fill(128);
             }
         }
         SupportedEncoding::Rgb(frame) => {
-            let w = frame.width() as usize;
-
             // Allocate temporary storage for full-res chroma planes.
             // TODO: eliminate this or make it much smaller (e.g. two rows).
             let mut u_plane_full: Vec<u8> = vec![0; nv12_luma.len()];
@@ -1042,7 +1006,7 @@ where
                     .iter()
                     .map(|rgb| RGB888toYUV444_bt601_full_swing(rgb[0], rgb[1], rgb[2]));
 
-                let dest_iter = dest_row[0..w].iter_mut();
+                let dest_iter = dest_row[..width].iter_mut();
 
                 for (ydest, udest, vdest, yuv) in izip![dest_iter, udest_row, vdest_row, yuv_iter] {
                     *ydest = yuv.Y;
@@ -1053,8 +1017,8 @@ where
 
             // Now downsample the full-res chroma planes.
             let half_stride = dest_stride; // This is not half because the two channels are interleaved.
-            for y in 0..(frame.height() as usize / 2) {
-                for x in 0..(frame.width() as usize / 2) {
+            for y in 0..(height / 2) {
+                for x in 0..(width / 2) {
                     let u_sum: u16 = u_plane_full[dest_stride * 2 * y + 2 * x] as u16
                         + u_plane_full[dest_stride * 2 * y + 2 * x + 1] as u16
                         + u_plane_full[dest_stride * (2 * y + 1) + 2 * x] as u16
@@ -1630,5 +1594,35 @@ mod tests {
             ));
             assert_eq!(buf, [77; 24]);
         }
+    }
+
+    #[test]
+    fn checked_image_sizes() {
+        assert_eq!(packed_stride(1 << 29, PixFmt::RGB8).unwrap(), 3 << 29);
+        assert!(matches!(
+            allocate_packed::<RGB8>(u32::MAX, u32::MAX),
+            Err(Error::InvalidAllocatedBufferSize | Error::InvalidAllocatedBufferStride)
+        ));
+    }
+
+    #[test]
+    #[expect(deprecated, reason = "check NV12 plane bounds")]
+    fn nv12_plane_sizes() -> Result<()> {
+        let src = OImage::<Mono8>::zeros(2, 2, 2).unwrap();
+        let mut buf = [77; 10];
+        let mut dest = ImageBufferMutRef::new(&mut buf);
+        assert!(matches!(
+            encode_into_nv12_inner(&src, &mut dest, usize::MAX),
+            Err(Error::InvalidAllocatedBufferSize)
+        ));
+        assert!(matches!(
+            encode_into_nv12_inner(&src, &mut dest, usize::MAX / 2 + 1),
+            Err(Error::InvalidAllocatedBufferSize)
+        ));
+        // Two full luma rows and one chroma row without final padding.
+        let mut view = ImageRefMut::<formats::pixel_format::NV12>::new(2, 2, 4, &mut buf).unwrap();
+        convert_into(&src, &mut view)?;
+        assert_eq!(buf, [0, 0, 77, 77, 0, 0, 77, 77, 128, 128]);
+        Ok(())
     }
 }
