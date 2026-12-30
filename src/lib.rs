@@ -11,7 +11,7 @@
 //! [machine_vision_formats] deprecates planar NV12. Conversion to Mono8 reads
 //! only the luma plane, using the source stride. It does not need chroma.
 //!
-//! To encode NV12, use [convert_into] with a caller-provided
+//! To encode NV12, use [convert_into] with even dimensions and a caller-provided
 //! buffer containing `height` luma rows followed by `height / 2` interleaved
 //! UV rows, all at the destination stride. [convert_ref] and [convert_owned]
 //! can pass through an existing NV12 image but cannot allocate a new one.
@@ -977,6 +977,10 @@ where
 {
     use itertools::izip;
 
+    // Each interleaved chroma pair covers one complete 2x2 block.
+    if !frame.width().is_multiple_of(2) || !frame.height().is_multiple_of(2) {
+        return Err(Error::InvalidAllocatedBufferSize);
+    }
     // Check support through the same conversion path even if there are no
     // planes to write. A zero pitch cannot be used for chunking.
     if frame.width() == 0 || frame.height() == 0 {
@@ -986,7 +990,7 @@ where
 
     let (width, height) = (frame.width() as usize, frame.height() as usize);
     // A row of chroma holds a U and a V for every two pixels.
-    let chroma_row_len = 2 * width.div_ceil(2);
+    let chroma_row_len = width;
     if dest_stride < chroma_row_len {
         return Err(Error::InvalidAllocatedBufferStride);
     }
@@ -1605,5 +1609,26 @@ mod tests {
         let rgb = convert_ref::<_, RGB8>(&pair)?;
         assert_eq!(rgb.image_data(), &[10, 10, 10, 20, 20, 20]);
         Ok(())
+    }
+
+    #[test]
+    #[expect(deprecated, reason = "exercise NV12 chroma block boundaries")]
+    fn nv12_rejects_partial_chroma_blocks() {
+        for (w, h) in [(3, 2), (2, 3), (3, 3)] {
+            let rgb = OImage::<RGB8>::zeros(w, h, w as usize * 3).unwrap();
+            let mono = OImage::<Mono8>::zeros(w, h, w as usize).unwrap();
+            let mut buf = [77; 24];
+            let mut dest =
+                ImageRefMut::<formats::pixel_format::NV12>::new(w, h, 4, &mut buf).unwrap();
+            assert!(matches!(
+                convert_into(&rgb, &mut dest),
+                Err(Error::InvalidAllocatedBufferSize)
+            ));
+            assert!(matches!(
+                convert_into(&mono, &mut dest),
+                Err(Error::InvalidAllocatedBufferSize)
+            ));
+            assert_eq!(buf, [77; 24]);
+        }
     }
 }
