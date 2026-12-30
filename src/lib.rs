@@ -3,6 +3,16 @@
 //! This crate contains a number of functions and helper types allow converting
 //! to and from types specified in the [machine_vision_formats] crate, such as
 //! the trait [machine_vision_formats::ImageData].
+//!
+//! # NV12
+//!
+//! [machine_vision_formats] deprecates planar NV12. Conversion to Mono8 reads
+//! only the luma plane, using the source stride. It does not need chroma.
+//!
+//! To encode NV12, use [convert_into] with a caller-provided
+//! buffer containing `height` luma rows followed by `height / 2` interleaved
+//! UV rows, all at the destination stride. [convert_ref] and [convert_owned]
+//! can pass through an existing NV12 image but cannot allocate a new one.
 
 // TODO: Add support for Reversible Color Transform (RCT) YUV types
 
@@ -15,7 +25,7 @@ use formats::{
     image_ref::{ImageRef, ImageRefMut},
     iter::{HasRowChunksExact, HasRowChunksExactMut},
     owned::OImage,
-    pixel_format::{Mono8, NV12, RGB8},
+    pixel_format::{Mono8, RGB8},
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -423,22 +433,6 @@ fn yuv444_into_mono8(
     Ok(())
 }
 
-/// Convert NV12 image data into pre-allocated Mono8 buffer.
-fn nv12_into_mono8(
-    frame: &dyn HasRowChunksExact<formats::pixel_format::NV12>,
-    dest: &mut dyn HasRowChunksExactMut<Mono8>,
-) -> Result<()> {
-    if !(dest.height() == frame.height() && dest.width() == frame.width()) {
-        return Err(Error::InvalidAllocatedBufferSize);
-    }
-
-    for (src_row, dest_row) in frame.rowchunks_exact().zip(dest.rowchunks_exact_mut()) {
-        dest_row[..frame.width() as usize].copy_from_slice(&src_row[..frame.width() as usize]);
-    }
-
-    Ok(())
-}
-
 /// If needed, copy original image data to remove stride.
 fn remove_padding<FMT>(frame: &dyn HasRowChunksExact<FMT>) -> Result<CowImage<'_, FMT>>
 where
@@ -539,6 +533,19 @@ fn force_buffer_pixel_format_ref<FMT1, FMT2>(
     ImageBufferMutRef::new(orig.data)
 }
 
+/// A newly allocated image cannot be NV12, which is planar: the buffers
+/// allocated here have the same number of bytes in every row.
+#[expect(
+    deprecated,
+    reason = "NV12 must still be told from the other pixel formats"
+)]
+fn refuse_new_nv12(src_fmt: PixFmt, dest_fmt: PixFmt) -> Result<()> {
+    if dest_fmt == PixFmt::NV12 {
+        return Err(Error::UnimplementedConversion(src_fmt, dest_fmt));
+    }
+    Ok(())
+}
+
 /// Convert input, a frame implementing [`OwnedImageStride<SRC>`], into
 /// an output implementing [`HasRowChunksExact<DEST>`].
 ///
@@ -570,6 +577,8 @@ where
         let dest = OImage::new(width, height, stride, buf).unwrap();
         return Ok(CowImage::Owned(dest));
     }
+
+    refuse_new_nv12(src_fmt, dest_fmt)?;
 
     // Allocate minimal size buffer for new image.
     let dest_min_stride = dest_fmt.bits_per_pixel() as usize * source.width() as usize / 8;
@@ -613,6 +622,8 @@ where
         return Ok(CowImage::Borrowed(force_pixel_format_ref(source)));
     }
 
+    refuse_new_nv12(src_fmt, dest_fmt)?;
+
     // Allocate minimal size buffer for new image.
     let dest_stride = calc_min_stride(source.width(), dest_fmt);
     let dest_size = calc_min_buf_size(source.width(), source.height(), dest_stride, dest_fmt);
@@ -632,6 +643,10 @@ where
 ///
 /// This is a general purpose function which should be able to convert between
 /// many types as efficiently as possible.
+#[expect(
+    deprecated,
+    reason = "NV12 must still be told from the other pixel formats"
+)]
 pub fn convert_into<SRC, DEST>(
     source: &dyn HasRowChunksExact<SRC>,
     dest: &mut dyn HasRowChunksExactMut<DEST>,
@@ -645,6 +660,21 @@ where
 
     if dest.width() != source.width() || dest.height() != source.height() {
         return Err(Error::InvalidAllocatedBufferSize);
+    }
+
+    if src_fmt == PixFmt::NV12 {
+        if dest_fmt != PixFmt::Mono8 {
+            return Err(Error::UnimplementedConversion(src_fmt, dest_fmt));
+        }
+        // NV12's average bit count does not describe the rows of either plane.
+        let luma = ImageRef::<Mono8>::new(
+            source.width(),
+            source.height(),
+            source.stride(),
+            source.image_data(),
+        )
+        .ok_or(Error::InvalidAllocatedBufferSize)?;
+        return convert_into(&luma, dest);
     }
 
     let dest_stride = dest.stride();
@@ -725,12 +755,6 @@ where
                     // .. from YUV444.
                     let yuv444 = force_pixel_format_ref(source);
                     yuv444_into_mono8(&yuv444, &mut dest_mono8)?;
-                    Ok(())
-                }
-                formats::pixel_format::PixFmt::NV12 => {
-                    // .. from NV12.
-                    let nv12 = force_pixel_format_ref(source);
-                    nv12_into_mono8(&nv12, &mut dest_mono8)?;
                     Ok(())
                 }
                 formats::pixel_format::PixFmt::BayerRG8
@@ -968,9 +992,12 @@ where
     Ok(result)
 }
 
+/// Write an image into a buffer laid out as NV12 by the caller: `height` rows
+/// of luma, then `height / 2` rows of interleaved U and V, all at `dest_stride`.
+#[expect(deprecated, reason = "NV12 is what hardware encoders take")]
 fn encode_into_nv12_inner<FMT>(
     frame: &dyn HasRowChunksExact<FMT>,
-    dest: &mut ImageBufferMutRef<NV12>,
+    dest: &mut ImageBufferMutRef<formats::pixel_format::NV12>,
     dest_stride: usize,
 ) -> Result<()>
 where
@@ -978,9 +1005,27 @@ where
 {
     use itertools::izip;
 
+    // Check support through the same conversion path even if there are no
+    // planes to write. A zero pitch cannot be used for chunking.
+    if frame.width() == 0 || frame.height() == 0 {
+        return to_rgb8_or_mono8(frame).map(|_| ());
+    }
     let frame = to_rgb8_or_mono8(frame)?;
 
-    let luma_size = frame.height() as usize * dest_stride;
+    let (width, height) = (frame.width() as usize, frame.height() as usize);
+    // A row of chroma holds a U and a V for every two pixels.
+    let chroma_row_len = 2 * width.div_ceil(2);
+    if dest_stride < chroma_row_len {
+        return Err(Error::InvalidAllocatedBufferStride);
+    }
+    let luma_size = height * dest_stride;
+    let chroma_size = match height / 2 {
+        0 => 0,
+        chroma_rows => (chroma_rows - 1) * dest_stride + chroma_row_len,
+    };
+    if dest.data.len() < luma_size + chroma_size {
+        return Err(Error::InvalidAllocatedBufferSize);
+    }
 
     let (nv12_luma, nv12_chroma) = dest.data.split_at_mut(luma_size);
 
@@ -1365,16 +1410,161 @@ mod tests {
         Ok(())
     }
 
+    /// The destination of an NV12 conversion: 4x4 pixels in a buffer laid out
+    /// with a stride of 6, every byte of it 0xEE.
+    #[expect(deprecated, reason = "NV12 is what hardware encoders take")]
+    fn nv12_4x4(
+        buf: &mut [u8],
+    ) -> formats::image_ref::ImageRefMut<'_, formats::pixel_format::NV12> {
+        buf.fill(0xEE);
+        formats::image_ref::ImageRefMut::new(4, 4, 6, buf).unwrap()
+    }
+
     #[test]
-    fn test_mono8_nv12_roundtrip() -> Result<()> {
+    fn test_mono8_into_nv12() -> Result<()> {
         let orig: OImage<formats::pixel_format::Mono8> =
-            OImage::new(256, 1, 256, (0u8..=255u8).collect()).unwrap();
-        let nv12 = convert_ref::<_, formats::pixel_format::NV12>(&orig)?;
-        let actual = convert_ref::<_, formats::pixel_format::Mono8>(&nv12)?;
-        for i in 0..256 {
-            assert_eq!(orig.image_data()[i], actual.image_data()[i]);
+            OImage::new(4, 4, 4, (0u8..16u8).collect()).unwrap();
+        // 4 rows of luma and 2 rows of chroma.
+        let mut buf = [0u8; 6 * 6];
+        convert_into(&orig, &mut nv12_4x4(&mut buf))?;
+        #[rustfmt::skip]
+        let expected = [
+            0, 1, 2, 3, 0xEE, 0xEE,
+            4, 5, 6, 7, 0xEE, 0xEE,
+            8, 9, 10, 11, 0xEE, 0xEE,
+            12, 13, 14, 15, 0xEE, 0xEE,
+            128, 128, 128, 128, 0xEE, 0xEE,
+            128, 128, 128, 128, 0xEE, 0xEE,
+        ];
+        assert_eq!(buf, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn test_rgb8_into_nv12() -> Result<()> {
+        // Red in the left half, blue in the right half.
+        let mut rgb = Vec::new();
+        for _row in 0..4 {
+            rgb.extend_from_slice(&[255, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255]);
         }
-        assert_eq!(orig.image_data(), actual.image_data());
+        let orig: OImage<formats::pixel_format::RGB8> = OImage::new(4, 4, 12, rgb).unwrap();
+        let red = RGB888toYUV444_bt601_full_swing(255, 0, 0);
+        let blue = RGB888toYUV444_bt601_full_swing(0, 0, 255);
+
+        let mut buf = [0u8; 6 * 6];
+        convert_into(&orig, &mut nv12_4x4(&mut buf))?;
+        let luma_row = [red.Y, red.Y, blue.Y, blue.Y, 0xEE, 0xEE];
+        let chroma_row = [red.U, red.V, blue.U, blue.V, 0xEE, 0xEE];
+        for (row_num, row) in buf.chunks_exact(6).enumerate() {
+            let expected = if row_num < 4 { luma_row } else { chroma_row };
+            assert_eq!(row, expected, "row {row_num}");
+        }
+        Ok(())
+    }
+
+    /// The buffer size check of machine-vision-formats does not cover the
+    /// chroma plane, so it has to be done here.
+    #[test]
+    #[expect(deprecated, reason = "NV12 is what hardware encoders take")]
+    fn test_nv12_destination_too_small() {
+        let orig: OImage<formats::pixel_format::Mono8> =
+            OImage::new(4, 4, 4, vec![0u8; 16]).unwrap();
+
+        // One byte short of 4 rows of luma and 2 rows of chroma.
+        let mut buf = [0u8; 4 * 6 - 1];
+        let mut dest =
+            formats::image_ref::ImageRefMut::<formats::pixel_format::NV12>::new(4, 4, 4, &mut buf)
+                .unwrap();
+        assert!(matches!(
+            convert_into(&orig, &mut dest),
+            Err(Error::InvalidAllocatedBufferSize)
+        ));
+    }
+
+    #[test]
+    #[expect(deprecated, reason = "NV12 is named to check that it is refused")]
+    fn test_unsupported_nv12_conversions_are_errors() {
+        use formats::pixel_format::{Mono8, NV12};
+
+        let mono: OImage<Mono8> = OImage::new(4, 4, 4, vec![0u8; 16]).unwrap();
+        // A new NV12 image.
+        assert!(matches!(
+            convert_ref::<_, NV12>(&mono),
+            Err(Error::UnimplementedConversion(PixFmt::Mono8, PixFmt::NV12))
+        ));
+        assert!(matches!(
+            convert_owned::<_, _, NV12>(mono.clone()),
+            Err(Error::UnimplementedConversion(PixFmt::Mono8, PixFmt::NV12))
+        ));
+
+        // NV12 as the source.
+        let nv12: OImage<NV12> = OImage::new(4, 4, 6, vec![0u8; 6 * 6]).unwrap();
+        let mut dest: OImage<RGB8> = OImage::zeros(4, 4, 12).unwrap();
+        assert!(matches!(
+            convert_into(&nv12, &mut dest),
+            Err(Error::UnimplementedConversion(PixFmt::NV12, PixFmt::RGB8))
+        ));
+        let mut buf = [0u8; 6 * 6];
+        assert!(matches!(
+            convert_into(&nv12, &mut nv12_4x4(&mut buf)),
+            Err(Error::UnimplementedConversion(PixFmt::NV12, PixFmt::NV12))
+        ));
+    }
+
+    #[test]
+    #[expect(deprecated, reason = "exercise empty NV12 destinations")]
+    fn empty_nv12_writes_nothing() -> Result<()> {
+        for (w, h) in [(0, 0), (0, 2), (2, 0)] {
+            let src = OImage::<RGB8>::zeros(w, h, w as usize * 3).unwrap();
+            let mut buf = [77; 4];
+            let mut dest =
+                ImageRefMut::<formats::pixel_format::NV12>::new(w, h, w as usize, &mut buf)
+                    .unwrap();
+            convert_into(&src, &mut dest)?;
+            assert_eq!(buf, [77; 4]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[expect(deprecated, reason = "check the NV12 destination path")]
+    fn empty_nv12_rejects_unsupported_input() {
+        use formats::pixel_format::{Mono32f, NV12};
+        for n in [0, 2] {
+            let frame = OImage::<Mono32f>::zeros(n, n, 4 * n as usize).unwrap();
+            let mut out = OImage::<NV12>::new(n, n, n as usize, vec![77; 6]).unwrap();
+            assert!(matches!(
+                convert_into(&frame, &mut out),
+                Err(Error::UnimplementedConversion(PixFmt::Mono32f, _))
+            ));
+            assert_eq!(out.image_data(), &[77; 6]);
+        }
+    }
+
+    #[test]
+    #[expect(deprecated, reason = "NV12 luma is a supported input")]
+    fn nv12_to_mono8_reads_only_luma() -> Result<()> {
+        for stride in [4, 6] {
+            let src = OImage::<formats::pixel_format::NV12>::new(
+                4,
+                4,
+                stride,
+                (0..(stride * 6) as u8).collect(),
+            )
+            .unwrap();
+            let expected: Vec<_> = (0..4)
+                .flat_map(|y| (0..4).map(move |x| (y * stride + x) as u8))
+                .collect();
+            let mut buf = [0xee; 19];
+            let mut dst = ImageRefMut::<Mono8>::new(4, 4, 5, &mut buf).unwrap();
+            convert_into(&src, &mut dst)?;
+            for (row, pixels) in buf.chunks(5).zip(expected.as_chunks::<4>().0) {
+                assert_eq!(&row[..4], pixels);
+                assert!(row[4..].iter().all(|&b| b == 0xee));
+            }
+            assert_eq!(convert_ref::<_, Mono8>(&src)?.image_data(), expected);
+            assert_eq!(convert_owned::<_, _, Mono8>(src)?.image_data(), expected);
+        }
         Ok(())
     }
 

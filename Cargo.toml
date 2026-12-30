@@ -12,7 +12,7 @@ repository = "https://github.com/strawlab/convert-image"
 categories = ["multimedia::images", "computer-vision"]
 
 [dependencies]
-machine-vision-formats = "0.1.4"
+machine-vision-formats = "0.1.8"
 image = { version = "0.25.10", default-features = false, features = [
     "jpeg",
     "png",
