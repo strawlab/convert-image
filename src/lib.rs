@@ -201,10 +201,9 @@ fn yuv422_into_rgb(
         .rowchunks_exact()
         .zip(dest_rgb.rowchunks_exact_mut())
     {
-        for (result_chunk, yuv422_pixpair) in dest_row[..(w * 3)]
-            .chunks_exact_mut(6)
-            .zip(src_row[..w * 2].chunks_exact(4))
-        {
+        let (dest_pixpairs, _) = dest_row[..(w * 3)].as_chunks_mut::<6>();
+        let (src_pixpairs, _) = src_row[..w * 2].as_chunks::<4>();
+        for (result_chunk, yuv422_pixpair) in dest_pixpairs.iter_mut().zip(src_pixpairs) {
             let u = yuv422_pixpair[0];
             let y1 = yuv422_pixpair[1];
             let v = yuv422_pixpair[2];
@@ -247,9 +246,8 @@ where
     match &frame {
         SupportedEncoding::Mono(mono) => {
             for (dest_row, src_row) in dest.rowchunks_exact_mut().zip(mono.rowchunks_exact()) {
-                for (dest_pixel, src_pixel) in
-                    dest_row[..(w * 3)].chunks_exact_mut(3).zip(&src_row[..w])
-                {
+                let (dest_pixels, _) = dest_row[..(w * 3)].as_chunks_mut::<3>();
+                for (dest_pixel, src_pixel) in dest_pixels.iter_mut().zip(&src_row[..w]) {
                     let yuv = YUV444 {
                         Y: *src_pixel,
                         U: 128,
@@ -263,10 +261,9 @@ where
         }
         SupportedEncoding::Rgb(rgb) => {
             for (dest_row, src_row) in dest.rowchunks_exact_mut().zip(rgb.rowchunks_exact()) {
-                for (dest_pixel, src_pixel) in dest_row[..(w * 3)]
-                    .chunks_exact_mut(3)
-                    .zip(src_row[..(w * 3)].chunks_exact(3))
-                {
+                let (dest_pixels, _) = dest_row[..(w * 3)].as_chunks_mut::<3>();
+                let (src_pixels, _) = src_row[..(w * 3)].as_chunks::<3>();
+                for (dest_pixel, src_pixel) in dest_pixels.iter_mut().zip(src_pixels) {
                     let yuv =
                         RGB888toYUV444_bt601_full_swing(src_pixel[0], src_pixel[1], src_pixel[2]);
                     dest_pixel[0] = yuv.Y;
@@ -348,7 +345,8 @@ fn mono8_into_rgb8(
 
     let w = src.width() as usize;
     for (src_row, dest_row) in src.rowchunks_exact().zip(dest_rgb.rowchunks_exact_mut()) {
-        for (dest_pix, src_pix) in dest_row[..(w * 3)].chunks_exact_mut(3).zip(&src_row[..w]) {
+        let (dest_pixels, _) = dest_row[..(w * 3)].as_chunks_mut::<3>();
+        for (dest_pix, src_pix) in dest_pixels.iter_mut().zip(&src_row[..w]) {
             dest_pix[0] = *src_pix;
             dest_pix[1] = *src_pix;
             dest_pix[2] = *src_pix;
@@ -372,10 +370,9 @@ fn rgba_into_rgb(
 
     let w = frame.width() as usize;
     for (src_row, dest_row) in frame.rowchunks_exact().zip(dest.rowchunks_exact_mut()) {
-        for (dest_pix, src_pix) in dest_row[..(w * 3)]
-            .chunks_exact_mut(3)
-            .zip(src_row[..(w * 4)].chunks_exact(4))
-        {
+        let (dest_pixels, _) = dest_row[..(w * 3)].as_chunks_mut::<3>();
+        let (src_pixels, _) = src_row[..(w * 4)].as_chunks::<4>();
+        for (dest_pix, src_pix) in dest_pixels.iter_mut().zip(src_pixels) {
             dest_pix[0] = src_pix[0];
             dest_pix[1] = src_pix[1];
             dest_pix[2] = src_pix[2];
@@ -396,8 +393,9 @@ fn rgb8_into_mono8(
 
     let w = frame.width() as usize;
     for (src_row, dest_row) in frame.rowchunks_exact().zip(dest.rowchunks_exact_mut()) {
-        let y_iter = src_row[..w * 3]
-            .chunks_exact(3)
+        let (src_pixels, _) = src_row[..w * 3].as_chunks::<3>();
+        let y_iter = src_pixels
+            .iter()
             .map(|rgb| RGB888toY4_bt601_full_swing(rgb[0], rgb[1], rgb[2]));
 
         let dest_iter = dest_row[0..w].iter_mut();
@@ -421,7 +419,8 @@ fn yuv444_into_mono8(
 
     let w = frame.width() as usize;
     for (src_row, dest_row) in frame.rowchunks_exact().zip(dest.rowchunks_exact_mut()) {
-        let y_iter = src_row[..w * 3].chunks_exact(3).map(|yuv444| yuv444[0]);
+        let (src_pixels, _) = src_row[..w * 3].as_chunks::<3>();
+        let y_iter = src_pixels.iter().map(|yuv444| yuv444[0]);
 
         let dest_iter = dest_row[0..w].iter_mut();
 
@@ -487,8 +486,6 @@ where
 /// the underlying data, but rather changes only the rust type. See
 /// [force_pixel_format] for a function which consumes the original data and
 /// moves it into the output.
-///
-/// For a mutable version of this function, see [force_pixel_format_ref_mut].
 pub fn force_pixel_format_ref<FMT1, FMT2>(frame: &dyn HasRowChunksExact<FMT1>) -> ImageRef<'_, FMT2>
 where
     FMT2: PixelFormat,
@@ -837,7 +834,7 @@ impl SupportedEncoding<'_> {
         }
     }
     #[inline]
-    fn rowchunks_exact(&self) -> machine_vision_formats::iter::RowChunksExact {
+    fn rowchunks_exact(&self) -> machine_vision_formats::iter::RowChunksExact<'_> {
         match self {
             SupportedEncoding::Rgb(m) => m.rowchunks_exact(),
             SupportedEncoding::Mono(m) => m.rowchunks_exact(),
@@ -966,7 +963,7 @@ where
         let mut dest = Vec::with_capacity(packed_stride * frame.height() as usize);
 
         for src_row in frame.rowchunks_exact() {
-            dest.extend_from_slice(&src_row[..]);
+            dest.extend_from_slice(src_row);
         }
 
         packed = Some(dest);
@@ -1061,8 +1058,9 @@ where
                 u_plane_full.chunks_exact_mut(dest_stride),
                 v_plane_full.chunks_exact_mut(dest_stride),
             ] {
-                let yuv_iter = src_row
-                    .chunks_exact(3)
+                let (src_pixels, _) = src_row.as_chunks::<3>();
+                let yuv_iter = src_pixels
+                    .iter()
                     .map(|rgb| RGB888toYUV444_bt601_full_swing(rgb[0], rgb[1], rgb[2]));
 
                 let dest_iter = dest_row[0..w].iter_mut();
@@ -1392,7 +1390,8 @@ mod tests {
         let orig: OImage<formats::pixel_format::Mono8> =
             OImage::new(256, 1, 256, (0u8..=255u8).collect()).unwrap();
         let rgb = convert_ref::<_, formats::pixel_format::RGB8>(&orig)?;
-        for (i, rgb_pix) in rgb.image_data().chunks_exact(3).enumerate() {
+        let (rgb_pixels, _) = rgb.image_data().as_chunks::<3>();
+        for (i, rgb_pix) in rgb_pixels.iter().enumerate() {
             assert_eq!(i, rgb_pix[0] as usize);
             assert_eq!(i, rgb_pix[1] as usize);
             assert_eq!(i, rgb_pix[2] as usize);
@@ -1455,9 +1454,10 @@ mod tests {
         convert_into(&orig, &mut nv12_4x4(&mut buf))?;
         let luma_row = [red.Y, red.Y, blue.Y, blue.Y, 0xEE, 0xEE];
         let chroma_row = [red.U, red.V, blue.U, blue.V, 0xEE, 0xEE];
-        for (row_num, row) in buf.chunks_exact(6).enumerate() {
+        let (rows, _) = buf.as_chunks::<6>();
+        for (row_num, row) in rows.iter().enumerate() {
             let expected = if row_num < 4 { luma_row } else { chroma_row };
-            assert_eq!(row, expected, "row {row_num}");
+            assert_eq!(*row, expected, "row {row_num}");
         }
         Ok(())
     }
@@ -1477,10 +1477,11 @@ mod tests {
 
         let mut buf = [0u8; 6 * 6];
         convert_into(&orig, &mut nv12_4x4(&mut buf))?;
-        for (row_num, row) in buf.chunks_exact(6).take(4).enumerate() {
+        let (rows, _) = buf.as_chunks::<6>();
+        for (row_num, row) in rows.iter().take(4).enumerate() {
             assert_eq!(row[..4], [white.Y; 4], "luma row {row_num}");
         }
-        for (row_num, row) in buf.chunks_exact(6).skip(4).enumerate() {
+        for (row_num, row) in rows.iter().skip(4).enumerate() {
             assert_eq!(
                 row[..4],
                 [white.U, white.V, white.U, white.V],
