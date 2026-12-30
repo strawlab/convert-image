@@ -10,12 +10,12 @@ use bayer as wang_debayer;
 use machine_vision_formats as formats;
 
 use formats::{
+    ImageBufferMutRef, OwnedImageStride, PixFmt, PixelFormat,
     cow::CowImage,
     image_ref::{ImageRef, ImageRefMut},
     iter::{HasRowChunksExact, HasRowChunksExactMut},
     owned::OImage,
     pixel_format::{Mono8, NV12, RGB8},
-    ImageBufferMutRef, OwnedImageStride, PixFmt, PixelFormat,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -77,11 +77,7 @@ impl RGB888 {
 
         let m1 = if dr > dg { dr } else { dg };
 
-        if m1 > db {
-            m1
-        } else {
-            db
-        }
+        if m1 > db { m1 } else { db }
     }
 
     fn distance(&self, other: &RGB888) -> i32 {
