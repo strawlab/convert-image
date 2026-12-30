@@ -3,9 +3,10 @@
 [![Documentation](https://docs.rs/convert-image/badge.svg)](https://docs.rs/convert-image/)
 [![Crates.io](https://img.shields.io/crates/v/convert-image.svg)](https://crates.io/crates/convert-image)
 
-This crate contains a number of functions and helper types allow converting to
-and from types specified in the
-[machine_vision_formats](https://crates.io/crates/convert-image) crate.
+This crate converts between pixel formats defined by
+[machine-vision-formats](https://crates.io/crates/machine-vision-formats).
+It also supports conversion to and from the `image` crate's `DynamicImage`
+and encoding frames as PNG or JPEG.
 
 ## Releases
 
