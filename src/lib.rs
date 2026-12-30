@@ -1310,16 +1310,8 @@ mod tests {
         // Confirm the data are correct.
         assert_eq!(im2.image_data(), frame.image_data());
 
-        // Now get a pointer to the original data.
-        let const_ptr = frame.image_data().as_ptr();
-        // Make it mutable.
-        let data_ptr = const_ptr as *mut u8;
-        // Now edit the original data.
-        unsafe {
-            *data_ptr = 2;
-        }
-        // And confirm that `im2` now will also have the new value;
-        assert_eq!(im2.image_data()[0], 2);
+        // A copy would have equal contents but a different address.
+        assert!(std::ptr::eq(im2.image_data(), frame.image_data()));
     }
 
     #[test]
@@ -1331,16 +1323,8 @@ mod tests {
         // Confirm the data are correct.
         assert_eq!(im2.image_data(), frame.image_data());
 
-        // Now get a pointer to the original data.
-        let const_ptr = frame.image_data().as_ptr();
-        // Make it mutable.
-        let data_ptr = const_ptr as *mut u8;
-        // Now edit the original data.
-        unsafe {
-            *data_ptr = 2;
-        }
-        // And confirm that `im2` now will also have the new value;
-        assert_eq!(im2.image_data()[0], 2);
+        // A copy would have equal contents but a different address.
+        assert!(std::ptr::eq(im2.image_data(), frame.image_data()));
     }
 
     #[test]
