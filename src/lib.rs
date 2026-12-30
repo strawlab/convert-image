@@ -23,7 +23,7 @@ use bayer as wang_debayer;
 use machine_vision_formats as formats;
 
 use formats::{
-    ImageBufferMutRef, OwnedImageStride, PixFmt, PixelFormat,
+    ImageBufferMutRef, ImageData, OwnedImageStride, PixFmt, PixelFormat,
     cow::CowImage,
     image_ref::{ImageRef, ImageRefMut},
     iter::{HasRowChunksExact, HasRowChunksExactMut},
@@ -64,7 +64,7 @@ fn packed_stride(width: u32, fmt: PixFmt) -> Result<usize> {
 }
 
 fn allocate_packed<F: PixelFormat>(width: u32, height: u32) -> Result<OImage<F>> {
-    let fmt = formats::pixel_format::pixfmt::<F>().unwrap();
+    let fmt = pixel_format::<F>()?;
     let stride = packed_stride(width, fmt)?;
     // OImage checks both the total length and the maximum slice size.
     OImage::zeros(width, height, stride).ok_or(Error::InvalidAllocatedBufferSize)
@@ -242,7 +242,7 @@ where
     let w = frame.width() as usize;
 
     // Expand UYVY pairs directly to avoid clipping and rounding through RGB.
-    if formats::pixel_format::pixfmt::<FMT>() == Ok(PixFmt::YUV422) {
+    if pixel_format::<FMT>()? == PixFmt::YUV422 {
         if !w.is_multiple_of(2) {
             return Err(Error::InvalidAllocatedBufferSize);
         }
@@ -317,7 +317,7 @@ where
         return Err(Error::InvalidAllocatedBufferStride);
     }
 
-    let src_fmt = machine_vision_formats::pixel_format::pixfmt::<FMT>().unwrap();
+    let src_fmt = pixel_format::<FMT>()?;
 
     let cfa = match src_fmt {
         formats::pixel_format::PixFmt::BayerRG8 => wang_debayer::CFA::RGGB,
@@ -455,13 +455,13 @@ fn remove_padding<FMT>(frame: &dyn HasRowChunksExact<FMT>) -> Result<CowImage<'_
 where
     FMT: PixelFormat,
 {
-    let fmt = machine_vision_formats::pixel_format::pixfmt::<FMT>().unwrap();
+    let fmt = pixel_format::<FMT>()?;
     let stride = packed_stride(frame.width(), fmt)?;
     if frame.stride() < stride {
         return Err(Error::InvalidAllocatedBufferStride);
     }
     if frame.stride() == stride {
-        return Ok(CowImage::Borrowed(force_pixel_format_ref(frame)));
+        return Ok(CowImage::Borrowed(try_force_pixel_format_ref(frame)?));
     }
     let mut dest = allocate_packed::<FMT>(frame.width(), frame.height())?;
     for (src, dst) in frame.rowchunks_exact().zip(dest.rowchunks_exact_mut()) {
@@ -498,37 +498,44 @@ pub fn force_pixel_format_ref<FMT1, FMT2>(frame: &dyn HasRowChunksExact<FMT1>) -
 where
     FMT2: PixelFormat,
 {
-    ImageRef::new(
-        frame.width(),
-        frame.height(),
-        frame.stride(),
-        frame.image_data(),
-    )
-    .unwrap()
+    try_force_pixel_format_ref(frame).expect("invalid layout for target pixel format")
 }
 
-/// Force interpretation of data from frame into another pixel_format.
-///
-/// This makes a view of the original data and does not perform conversion of
-/// the underlying data, but rather changes only the rust type. See
-/// [force_pixel_format] for a function which consumes the original data and
-/// moves it into the output.
-///
-/// This is a mutable version of [force_pixel_format_ref].
-fn force_pixel_format_ref_mut<FMT1, FMT2>(
+// PixelFormat is open to external implementations, but ImageRef constructors
+// can only handle formats known to machine-vision-formats.
+fn pixel_format<F: PixelFormat>() -> Result<PixFmt> {
+    formats::pixel_format::pixfmt::<F>()
+        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg).into())
+}
+
+#[expect(deprecated, reason = "NV12 uses the pitch of its luma plane")]
+fn check_stride<F: PixelFormat>(width: u32, stride: usize) -> Result<()> {
+    let minimum = match pixel_format::<F>()? {
+        PixFmt::NV12 => width as usize,
+        fmt => packed_stride(width, fmt)?,
+    };
+    if stride < minimum {
+        return Err(Error::InvalidAllocatedBufferStride);
+    }
+    Ok(())
+}
+
+fn try_force_pixel_format_ref<FMT1, FMT2: PixelFormat>(
+    frame: &dyn HasRowChunksExact<FMT1>,
+) -> Result<ImageRef<'_, FMT2>> {
+    let (width, height, stride) = (frame.width(), frame.height(), frame.stride());
+    check_stride::<FMT2>(width, stride)?;
+    ImageRef::new(width, height, stride, frame.image_data())
+        .ok_or(Error::InvalidAllocatedBufferSize)
+}
+
+fn try_force_pixel_format_ref_mut<FMT1, FMT2: PixelFormat>(
     frame: &mut dyn HasRowChunksExactMut<FMT1>,
-) -> ImageRefMut<'_, FMT2>
-where
-    FMT1: PixelFormat,
-    FMT2: PixelFormat,
-{
-    ImageRefMut::new(
-        frame.width(),
-        frame.height(),
-        frame.stride(),
-        frame.buffer_mut_ref().data,
-    )
-    .unwrap()
+) -> Result<ImageRefMut<'_, FMT2>> {
+    let (width, height, stride) = (frame.width(), frame.height(), frame.stride());
+    check_stride::<FMT2>(width, stride)?;
+    ImageRefMut::new(width, height, stride, frame.buffer_mut_ref().data)
+        .ok_or(Error::InvalidAllocatedBufferSize)
 }
 
 /// Force interpretation of data from frame into another pixel_format.
@@ -538,17 +545,24 @@ fn force_buffer_pixel_format_ref<FMT1, FMT2>(
     ImageBufferMutRef::new(orig.data)
 }
 
-/// A newly allocated image cannot be NV12, which is planar: the buffers
-/// allocated here have the same number of bytes in every row.
-#[expect(
-    deprecated,
-    reason = "NV12 must still be told from the other pixel formats"
-)]
-fn refuse_new_nv12(src_fmt: PixFmt, dest_fmt: PixFmt) -> Result<()> {
-    if dest_fmt == PixFmt::NV12 {
+// Check the source before allocating based on dimensions supplied by a caller.
+#[expect(deprecated, reason = "NV12 input only needs a validated luma plane")]
+fn convert_new<SRC: PixelFormat, DEST: PixelFormat>(
+    source: &dyn HasRowChunksExact<SRC>,
+    src_fmt: PixFmt,
+    dest_fmt: PixFmt,
+) -> Result<OImage<DEST>> {
+    if dest_fmt == PixFmt::NV12 || (src_fmt == PixFmt::NV12 && dest_fmt != PixFmt::Mono8) {
         return Err(Error::UnimplementedConversion(src_fmt, dest_fmt));
     }
-    Ok(())
+    if src_fmt == PixFmt::NV12 {
+        let luma = try_force_pixel_format_ref::<_, Mono8>(source)?;
+        return convert_new(&luma, PixFmt::Mono8, dest_fmt);
+    }
+    let source = try_force_pixel_format_ref::<_, SRC>(source)?;
+    let mut dest = allocate_packed::<DEST>(source.width(), source.height())?;
+    convert_checked(&source, &mut dest, src_fmt, dest_fmt)?;
+    Ok(dest)
 }
 
 /// Convert input, a frame implementing [`OwnedImageStride<SRC>`], into
@@ -570,30 +584,22 @@ where
     SRC: PixelFormat,
     DEST: PixelFormat,
 {
-    let src_fmt = machine_vision_formats::pixel_format::pixfmt::<SRC>().unwrap();
-    let dest_fmt = machine_vision_formats::pixel_format::pixfmt::<DEST>().unwrap();
+    let src_fmt = pixel_format::<SRC>()?;
+    let dest_fmt = pixel_format::<DEST>()?;
 
     // If format does not change, move original data without copy.
     if src_fmt == dest_fmt {
         let width = source.width();
         let height = source.height();
         let stride = source.stride();
+        check_stride::<DEST>(width, stride)?;
         let buf: Vec<u8> = source.into();
         let dest =
             OImage::new(width, height, stride, buf).ok_or(Error::InvalidAllocatedBufferSize)?;
         return Ok(CowImage::Owned(dest));
     }
 
-    refuse_new_nv12(src_fmt, dest_fmt)?;
-
-    // Allocate minimal size buffer for new image.
-    let mut dest = allocate_packed::<DEST>(source.width(), source.height())?;
-
-    // Fill the new buffer.
-    convert_into(&source, &mut dest)?;
-
-    // Return the new buffer as a new image.
-    Ok(CowImage::Owned(dest))
+    Ok(CowImage::Owned(convert_new(&source, src_fmt, dest_fmt)?))
 }
 
 /// Convert input image, a reference to a trait object implementing
@@ -616,24 +622,15 @@ where
     SRC: PixelFormat,
     DEST: PixelFormat,
 {
-    let src_fmt = machine_vision_formats::pixel_format::pixfmt::<SRC>().unwrap();
-    let dest_fmt = machine_vision_formats::pixel_format::pixfmt::<DEST>().unwrap();
+    let src_fmt = pixel_format::<SRC>()?;
+    let dest_fmt = pixel_format::<DEST>()?;
 
     // If format does not change, return reference to original image without copy.
     if src_fmt == dest_fmt {
-        return Ok(CowImage::Borrowed(force_pixel_format_ref(source)));
+        return Ok(CowImage::Borrowed(try_force_pixel_format_ref(source)?));
     }
 
-    refuse_new_nv12(src_fmt, dest_fmt)?;
-
-    // Allocate minimal size buffer for new image.
-    let mut dest = allocate_packed::<DEST>(source.width(), source.height())?;
-
-    // Fill the new buffer.
-    convert_into(source, &mut dest)?;
-
-    // Return the new buffer as a new image.
-    Ok(CowImage::Owned(dest))
+    Ok(CowImage::Owned(convert_new(source, src_fmt, dest_fmt)?))
 }
 
 /// Convert input image, a reference to a trait object implementing
@@ -654,8 +651,8 @@ where
     SRC: PixelFormat,
     DEST: PixelFormat,
 {
-    let src_fmt = machine_vision_formats::pixel_format::pixfmt::<SRC>().unwrap();
-    let dest_fmt = machine_vision_formats::pixel_format::pixfmt::<DEST>().unwrap();
+    let src_fmt = pixel_format::<SRC>()?;
+    let dest_fmt = pixel_format::<DEST>()?;
 
     if dest.width() != source.width() || dest.height() != source.height() {
         return Err(Error::InvalidAllocatedBufferSize);
@@ -666,20 +663,24 @@ where
             return Err(Error::UnimplementedConversion(src_fmt, dest_fmt));
         }
         // NV12's average bit count does not describe the rows of either plane.
-        let luma = ImageRef::<Mono8>::new(
-            source.width(),
-            source.height(),
-            source.stride(),
-            source.image_data(),
-        )
-        .ok_or(Error::InvalidAllocatedBufferSize)?;
-        return convert_into(&luma, dest);
+        let luma = try_force_pixel_format_ref::<_, Mono8>(source)?;
+        return convert_checked(&luma, dest, PixFmt::Mono8, dest_fmt);
     }
 
-    let dest_stride = dest.stride();
+    let source = try_force_pixel_format_ref::<_, SRC>(source)?;
+    convert_checked(&source, dest, src_fmt, dest_fmt)
+}
 
+#[expect(deprecated, reason = "NV12 destinations have separate plane checks")]
+fn convert_checked<SRC: PixelFormat, DEST: PixelFormat>(
+    source: &ImageRef<'_, SRC>,
+    dest: &mut dyn HasRowChunksExactMut<DEST>,
+    src_fmt: PixFmt,
+    dest_fmt: PixFmt,
+) -> Result<()> {
     // If format does not change, copy the data row-by-row to respect strides.
     if src_fmt == dest_fmt {
+        let mut dest = try_force_pixel_format_ref_mut::<_, DEST>(dest)?;
         for (src_row, dest_row) in source.rowchunks_exact().zip(dest.rowchunks_exact_mut()) {
             dest_row.copy_from_slice(src_row);
         }
@@ -688,13 +689,7 @@ where
 
     match dest_fmt {
         formats::pixel_format::PixFmt::RGB8 => {
-            let mut dest_rgb = ImageRefMut::new(
-                dest.width(),
-                dest.height(),
-                dest.stride(),
-                dest.buffer_mut_ref().data,
-            )
-            .ok_or(Error::InvalidAllocatedBufferSize)?;
+            let mut dest_rgb = try_force_pixel_format_ref_mut(dest)?;
             // Convert to RGB8..
             match src_fmt {
                 formats::pixel_format::PixFmt::BayerRG8
@@ -709,19 +704,19 @@ where
                 }
                 formats::pixel_format::PixFmt::Mono8 => {
                     // .. from mono8.
-                    let mono8 = force_pixel_format_ref(source);
+                    let mono8 = try_force_pixel_format_ref(source)?;
                     mono8_into_rgb8(&mono8, &mut dest_rgb)?;
                     Ok(())
                 }
                 formats::pixel_format::PixFmt::RGBA8 => {
                     // .. from rgba8.
-                    let rgba8 = force_pixel_format_ref(source);
+                    let rgba8 = try_force_pixel_format_ref(source)?;
                     rgba_into_rgb(&rgba8, &mut dest_rgb)?;
                     Ok(())
                 }
                 formats::pixel_format::PixFmt::YUV422 => {
                     // .. from YUV422.
-                    let yuv422 = force_pixel_format_ref(source);
+                    let yuv422 = try_force_pixel_format_ref(source)?;
                     yuv422_into_rgb(&yuv422, &mut dest_rgb)?;
                     Ok(())
                 }
@@ -729,19 +724,13 @@ where
             }
         }
         formats::pixel_format::PixFmt::Mono8 => {
-            let mut dest_mono8 = ImageRefMut::new(
-                dest.width(),
-                dest.height(),
-                dest.stride(),
-                dest.buffer_mut_ref().data,
-            )
-            .ok_or(Error::InvalidAllocatedBufferSize)?;
+            let mut dest_mono8 = try_force_pixel_format_ref_mut(dest)?;
 
             // Convert to Mono8..
             match src_fmt {
                 formats::pixel_format::PixFmt::RGB8 => {
                     // .. from RGB8.
-                    let tmp = force_pixel_format_ref(source);
+                    let tmp = try_force_pixel_format_ref(source)?;
                     {
                         rgb8_into_mono8(&tmp, &mut dest_mono8)?;
                     }
@@ -749,7 +738,7 @@ where
                 }
                 formats::pixel_format::PixFmt::YUV444 => {
                     // .. from YUV444.
-                    let yuv444 = force_pixel_format_ref(source);
+                    let yuv444 = try_force_pixel_format_ref(source)?;
                     yuv444_into_mono8(&yuv444, &mut dest_mono8)?;
                     Ok(())
                 }
@@ -773,12 +762,14 @@ where
         formats::pixel_format::PixFmt::YUV444 => {
             // Convert to YUV444.
             let mut dest2: ImageRefMut<'_, machine_vision_formats::pixel_format::YUV444> =
-                force_pixel_format_ref_mut(dest);
+                try_force_pixel_format_ref_mut(dest)?;
             into_yuv444(source, &mut dest2)?;
             Ok(())
         }
         formats::pixel_format::PixFmt::NV12 => {
             // Convert to NV12.
+            let dest_stride = dest.stride();
+            check_stride::<DEST>(source.width(), dest_stride)?;
             let mut dest2 = force_buffer_pixel_format_ref(dest.buffer_mut_ref());
             encode_into_nv12_inner(source, &mut dest2, dest_stride)?;
             Ok(())
@@ -872,9 +863,7 @@ fn to_rgb8_or_mono8<FMT>(frame: &dyn HasRowChunksExact<FMT>) -> Result<Supported
 where
     FMT: PixelFormat,
 {
-    if machine_vision_formats::pixel_format::pixfmt::<FMT>().unwrap()
-        == formats::pixel_format::PixFmt::Mono8
-    {
+    if pixel_format::<FMT>()? == formats::pixel_format::PixFmt::Mono8 {
         let im = convert_ref::<_, formats::pixel_format::Mono8>(frame)?;
         Ok(SupportedEncoding::Mono(Box::new(im)))
     } else {
@@ -896,12 +885,14 @@ where
     match coding {
         image::ColorType::L8 => {
             let imbuf: image::ImageBuffer<image::Luma<_>, _> =
-                image::ImageBuffer::from_raw(frame.width(), frame.height(), packed).unwrap();
+                image::ImageBuffer::from_raw(frame.width(), frame.height(), packed)
+                    .ok_or(Error::InvalidAllocatedBufferSize)?;
             Ok(imbuf.into())
         }
         image::ColorType::Rgb8 => {
             let imbuf: image::ImageBuffer<image::Rgb<_>, _> =
-                image::ImageBuffer::from_raw(frame.width(), frame.height(), packed).unwrap();
+                image::ImageBuffer::from_raw(frame.width(), frame.height(), packed)
+                    .ok_or(Error::InvalidAllocatedBufferSize)?;
             Ok(imbuf.into())
         }
         _ => {
@@ -1057,7 +1048,7 @@ where
 #[cfg(test)]
 mod tests {
     use crate::*;
-    use formats::{ImageBuffer, ImageBufferRef, ImageData, Stride};
+    use formats::{ImageBuffer, ImageBufferRef, Stride};
 
     /// An RoiImage maintains a reference to the original image but views a
     /// subregion of the original data.
@@ -1678,5 +1669,113 @@ mod tests {
             Err(Error::InvalidAllocatedBufferSize)
         ));
         Ok(())
+    }
+
+    // External implementations can report layouts that the built-in
+    // constructors would reject.
+    struct External<F> {
+        stride: usize,
+        data: Vec<u8>,
+        fmt: std::marker::PhantomData<F>,
+    }
+
+    impl<F> External<F> {
+        fn new(stride: usize, len: usize) -> Self {
+            Self {
+                stride,
+                data: vec![77; len],
+                fmt: std::marker::PhantomData,
+            }
+        }
+    }
+
+    impl<F> Stride for External<F> {
+        fn stride(&self) -> usize {
+            self.stride
+        }
+    }
+
+    impl<F: PixelFormat> ImageData<F> for External<F> {
+        fn width(&self) -> u32 {
+            3
+        }
+        fn height(&self) -> u32 {
+            2
+        }
+        fn buffer_ref(&self) -> ImageBufferRef<'_, F> {
+            ImageBufferRef::new(&self.data)
+        }
+        fn buffer(self) -> ImageBuffer<F> {
+            ImageBuffer::new(self.data)
+        }
+    }
+
+    impl<F: PixelFormat> formats::ImageMutData<F> for External<F> {
+        fn buffer_mut_ref(&mut self) -> ImageBufferMutRef<'_, F> {
+            ImageBufferMutRef::new(&mut self.data)
+        }
+    }
+
+    impl<F> From<External<F>> for Vec<u8> {
+        fn from(frame: External<F>) -> Self {
+            frame.data
+        }
+    }
+
+    #[test]
+    fn invalid_external_sources_return_errors() {
+        let short = External::<Mono8>::new(2, 6);
+        assert!(matches!(
+            convert_ref::<_, RGB8>(&short),
+            Err(Error::InvalidAllocatedBufferStride)
+        ));
+        assert!(matches!(
+            convert_ref::<_, Mono8>(&short),
+            Err(Error::InvalidAllocatedBufferStride)
+        ));
+        assert!(matches!(
+            frame_to_image(&short),
+            Err(Error::InvalidAllocatedBufferStride)
+        ));
+        assert!(matches!(
+            convert_owned::<_, _, RGB8>(short),
+            Err(Error::InvalidAllocatedBufferStride)
+        ));
+        let mut dest = OImage::<Mono8>::zeros(3, 2, 3).unwrap();
+        for stride in [3, usize::MAX] {
+            let truncated = External::<Mono8>::new(stride, 5);
+            assert!(matches!(
+                convert_into(&truncated, &mut dest),
+                Err(Error::InvalidAllocatedBufferSize)
+            ));
+            assert_eq!(dest.image_data(), &[0; 6]);
+        }
+    }
+
+    #[test]
+    fn invalid_external_destinations_are_untouched() {
+        let src = OImage::<Mono8>::zeros(3, 2, 3).unwrap();
+        let mut short = External::<Mono8>::new(2, 6);
+        assert!(matches!(
+            convert_into(&src, &mut short),
+            Err(Error::InvalidAllocatedBufferStride)
+        ));
+        assert_eq!(short.data, [77; 6]);
+        let mut truncated = External::<formats::pixel_format::YUV444>::new(9, 17);
+        assert!(matches!(
+            convert_into(&src, &mut truncated),
+            Err(Error::InvalidAllocatedBufferSize)
+        ));
+        assert_eq!(truncated.data, [77; 17]);
+    }
+
+    #[test]
+    fn unknown_external_format_returns_invalid_input() {
+        #[derive(Clone)]
+        struct Unknown;
+        impl PixelFormat for Unknown {}
+        let src = External::<Unknown>::new(3, 6);
+        assert!(matches!(convert_ref::<_, RGB8>(&src),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput));
     }
 }
