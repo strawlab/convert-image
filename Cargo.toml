@@ -19,4 +19,4 @@ image = { version = "0.25.10", default-features = false, features = [
 ] }
 thiserror = "2"
 bayer = { version = "0.1", default-features = false }
-itertools = "0.14"
+itertools = "0.16"
