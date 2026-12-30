@@ -4,7 +4,8 @@
 //! to and from types specified in the [machine_vision_formats] crate, such as
 //! the trait [machine_vision_formats::ImageData].
 //!
-//! Decoding packed YUV422 (UYVY) requires an even width.
+//! Decoding packed YUV422 (UYVY) requires an even width. Conversion to
+//! YUV444 preserves both luma samples and shares the pair's U and V values.
 //!
 //! # NV12
 //!
@@ -240,11 +241,21 @@ where
     }
     let w = frame.width() as usize;
 
-    // Convert to Mono8 or RGB8 TODO: if input encoding is YUV already, do
-    // something better than this. We can assume that it won't be YUV444 because
-    // we check for such no-op calls in `convert_into()`. But other YUV
-    // encodings won't be caught there and we should avoid a round-trip through
-    // RGB.
+    // Expand UYVY pairs directly to avoid clipping and rounding through RGB.
+    if formats::pixel_format::pixfmt::<FMT>() == Ok(PixFmt::YUV422) {
+        if !w.is_multiple_of(2) {
+            return Err(Error::InvalidAllocatedBufferSize);
+        }
+        for (src, dst) in frame.rowchunks_exact().zip(dest.rowchunks_exact_mut()) {
+            let (pairs, _) = src.as_chunks::<4>();
+            let (out, _) = dst.as_chunks_mut::<6>();
+            for (&[u, y0, v, y1], pixels) in pairs.iter().zip(out) {
+                *pixels = [y0, u, v, y1, u, v];
+            }
+        }
+        return Ok(());
+    }
+
     let frame = to_rgb8_or_mono8(frame)?;
 
     match &frame {
@@ -1646,5 +1657,26 @@ mod tests {
                 Err(Error::Bayer(wang_debayer::BayerError::WrongResolution))
             ));
         }
+    }
+
+    #[test]
+    fn yuv422_to_yuv444_preserves_samples_and_padding() -> Result<()> {
+        use formats::pixel_format::{YUV422, YUV444};
+        let src =
+            ImageRef::<YUV422>::new(2, 2, 5, &[100, 100, 150, 180, 77, 255, 0, 128, 255]).unwrap();
+        let mut data = [42; 13];
+        let mut dst = ImageRefMut::<YUV444>::new(2, 2, 7, &mut data).unwrap();
+        convert_into(&src, &mut dst)?;
+        assert_eq!(
+            data,
+            [100, 100, 150, 180, 100, 150, 42, 0, 255, 128, 255, 255, 128]
+        );
+
+        let odd = OImage::<YUV422>::zeros(3, 1, 6).unwrap();
+        assert!(matches!(
+            convert_ref::<_, YUV444>(&odd),
+            Err(Error::InvalidAllocatedBufferSize)
+        ));
+        Ok(())
     }
 }
