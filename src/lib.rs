@@ -1056,12 +1056,12 @@ where
             let mut v_plane_full: Vec<u8> = vec![0; nv12_luma.len()];
 
             for (src_row, dest_row, udest_row, vdest_row) in izip![
-                frame.image_data().chunks_exact(frame.stride()),
+                frame.rowchunks_exact(),
                 nv12_luma.chunks_exact_mut(dest_stride),
                 u_plane_full.chunks_exact_mut(dest_stride),
                 v_plane_full.chunks_exact_mut(dest_stride),
             ] {
-                let yuv_iter = src_row[..w * 3]
+                let yuv_iter = src_row
                     .chunks_exact(3)
                     .map(|rgb| RGB888toYUV444_bt601_full_swing(rgb[0], rgb[1], rgb[2]));
 
@@ -1458,6 +1458,34 @@ mod tests {
         for (row_num, row) in buf.chunks_exact(6).enumerate() {
             let expected = if row_num < 4 { luma_row } else { chroma_row };
             assert_eq!(row, expected, "row {row_num}");
+        }
+        Ok(())
+    }
+
+    /// The buffer of a source image may end at its last pixel, without the
+    /// padding of the last row. That row was once left out.
+    #[test]
+    fn test_rgb8_ending_at_the_last_pixel_into_nv12() -> Result<()> {
+        // 4x4 pixels, all white, with a stride of 16 and 4 bytes of padding.
+        const STRIDE: usize = 16;
+        let mut rgb = vec![0u8; STRIDE * 3 + 12];
+        for row in rgb.chunks_mut(STRIDE) {
+            row[..12].fill(255);
+        }
+        let orig: OImage<formats::pixel_format::RGB8> = OImage::new(4, 4, STRIDE, rgb).unwrap();
+        let white = RGB888toYUV444_bt601_full_swing(255, 255, 255);
+
+        let mut buf = [0u8; 6 * 6];
+        convert_into(&orig, &mut nv12_4x4(&mut buf))?;
+        for (row_num, row) in buf.chunks_exact(6).take(4).enumerate() {
+            assert_eq!(row[..4], [white.Y; 4], "luma row {row_num}");
+        }
+        for (row_num, row) in buf.chunks_exact(6).skip(4).enumerate() {
+            assert_eq!(
+                row[..4],
+                [white.U, white.V, white.U, white.V],
+                "chroma row {row_num}"
+            );
         }
         Ok(())
     }
