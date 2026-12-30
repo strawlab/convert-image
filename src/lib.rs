@@ -840,16 +840,36 @@ impl SupportedEncoding<'_> {
             SupportedEncoding::Mono(m) => m.rowchunks_exact(),
         }
     }
-    #[inline]
-    fn pixfmt(&self) -> formats::pixel_format::PixFmt {
+    fn color_type(&self) -> image::ColorType {
         match self {
-            SupportedEncoding::Rgb(_) => {
-                machine_vision_formats::pixel_format::pixfmt::<RGB8>().unwrap()
-            }
-            SupportedEncoding::Mono(_) => {
-                machine_vision_formats::pixel_format::pixfmt::<Mono8>().unwrap()
-            }
+            Self::Mono(_) => image::ColorType::L8,
+            Self::Rgb(_) => image::ColorType::Rgb8,
         }
+    }
+
+    // The image crate requires exactly the active pixels, even if a view
+    // extends into the following rows of its backing buffer.
+    fn packed_pixels(&self) -> Result<std::borrow::Cow<'_, [u8]>> {
+        use std::borrow::Cow;
+        let stride = (self.width() as usize)
+            .checked_mul(self.color_type().bytes_per_pixel() as usize)
+            .ok_or(Error::InvalidAllocatedBufferStride)?;
+        let len = stride
+            .checked_mul(self.height() as usize)
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or(Error::InvalidAllocatedBufferSize)?;
+        if self.stride() == stride {
+            return self
+                .image_data()
+                .get(..len)
+                .map(Cow::Borrowed)
+                .ok_or(Error::InvalidAllocatedBufferSize);
+        }
+        let mut pixels = Vec::with_capacity(len);
+        for row in self.rowchunks_exact() {
+            pixels.extend_from_slice(row);
+        }
+        Ok(Cow::Owned(pixels))
     }
 }
 
@@ -876,39 +896,8 @@ where
 {
     let frame = to_rgb8_or_mono8(frame)?;
 
-    let (coding, pixfmt) = match &frame {
-        SupportedEncoding::Mono(_) => {
-            let pixfmt = machine_vision_formats::pixel_format::pixfmt::<Mono8>().unwrap();
-            debug_assert_eq!(frame.pixfmt(), pixfmt);
-            (image::ColorType::L8, pixfmt)
-        }
-        SupportedEncoding::Rgb(_) => {
-            let pixfmt = machine_vision_formats::pixel_format::pixfmt::<RGB8>().unwrap();
-            debug_assert_eq!(frame.pixfmt(), pixfmt);
-            (image::ColorType::Rgb8, pixfmt)
-        }
-    };
-
-    let packed_stride = calc_min_stride(frame.width(), pixfmt);
-
-    // The encoders in the `image` crate only handle packed inputs. We check if
-    // our data is packed and if not, make a packed copy.
-
-    let mut packed = None;
-    if frame.stride() != packed_stride {
-        let dest_sz = calc_min_buf_size(frame.width(), frame.height(), packed_stride, pixfmt);
-        let mut dest = Vec::with_capacity(dest_sz);
-        for src_row in frame.rowchunks_exact() {
-            debug_assert_eq!(src_row.len(), packed_stride);
-            dest.extend_from_slice(&src_row[..packed_stride]);
-        }
-        packed = Some(dest);
-    }
-
-    let packed = match packed {
-        None => frame.image_data().to_vec(),
-        Some(p) => p,
-    };
+    let coding = frame.color_type();
+    let packed = frame.packed_pixels()?.into_owned();
 
     match coding {
         image::ColorType::L8 => {
@@ -949,30 +938,9 @@ where
 
     let frame = to_rgb8_or_mono8(frame)?;
 
-    let (coding, bytes_per_pixel) = match &frame {
-        SupportedEncoding::Mono(_) => (image::ColorType::L8, 1),
-        SupportedEncoding::Rgb(_) => (image::ColorType::Rgb8, 3),
-    };
-
-    // The encoders in the `image` crate only handle packed inputs. We check if
-    // our data is packed and if not, make a packed copy.
-
-    let mut packed = None;
-    let packed_stride = frame.width() as usize * bytes_per_pixel as usize;
-    if frame.stride() != packed_stride {
-        let mut dest = Vec::with_capacity(packed_stride * frame.height() as usize);
-
-        for src_row in frame.rowchunks_exact() {
-            dest.extend_from_slice(src_row);
-        }
-
-        packed = Some(dest);
-    }
-
-    let use_frame = match &packed {
-        None => frame.image_data(),
-        Some(p) => p.as_slice(),
-    };
+    let coding = frame.color_type();
+    let pixels = frame.packed_pixels()?;
+    let use_frame = pixels.as_ref();
 
     match opts {
         EncoderOptions::Jpeg(quality) => {
@@ -1592,5 +1560,26 @@ mod tests {
         let actual = convert_ref::<_, formats::pixel_format::Mono8>(&yuv)?;
         assert_eq!(orig.image_data(), actual.image_data());
         Ok(())
+    }
+
+    #[test]
+    fn encoders_ignore_trailing_bytes() -> Result<()> {
+        fn check<F: PixelFormat>(stride: usize) -> Result<()> {
+            let pixels = vec![42; 2 * stride];
+            let mut backing = pixels.clone();
+            backing.push(99);
+            let exact = ImageRef::<F>::new(2, 2, stride, &pixels).unwrap();
+            let view = ImageRef::<F>::new(2, 2, stride, &backing).unwrap();
+            assert_eq!(frame_to_image(&view)?.as_bytes(), pixels);
+            for opts in [EncoderOptions::Png, EncoderOptions::Jpeg(90)] {
+                assert_eq!(
+                    frame_to_encoded_buffer(&view, opts)?,
+                    frame_to_encoded_buffer(&exact, opts)?
+                );
+            }
+            Ok(())
+        }
+        check::<Mono8>(2)?;
+        check::<RGB8>(6)
     }
 }
