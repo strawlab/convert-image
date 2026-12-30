@@ -4,6 +4,8 @@
 //! to and from types specified in the [machine_vision_formats] crate, such as
 //! the trait [machine_vision_formats::ImageData].
 //!
+//! Decoding packed YUV422 (UYVY) requires an even width.
+//!
 //! # NV12
 //!
 //! [machine_vision_formats] deprecates planar NV12. Conversion to Mono8 reads
@@ -187,6 +189,11 @@ fn yuv422_into_rgb(
     dest_rgb: &mut dyn HasRowChunksExactMut<RGB8>,
 ) -> Result<()> {
     if src_yuv422.width() != dest_rgb.width() || src_yuv422.height() != dest_rgb.height() {
+        return Err(Error::InvalidAllocatedBufferSize);
+    }
+
+    // A UYVY group always describes two pixels.
+    if !src_yuv422.width().is_multiple_of(2) {
         return Err(Error::InvalidAllocatedBufferSize);
     }
 
@@ -1581,5 +1588,22 @@ mod tests {
         }
         check::<Mono8>(2)?;
         check::<RGB8>(6)
+    }
+
+    #[test]
+    fn yuv422_requires_complete_pairs() -> Result<()> {
+        use formats::pixel_format::YUV422;
+        let odd = OImage::<YUV422>::zeros(3, 1, 6).unwrap();
+        let mut dest = OImage::<RGB8>::new(3, 1, 9, vec![77; 9]).unwrap();
+        assert!(matches!(
+            convert_into(&odd, &mut dest),
+            Err(Error::InvalidAllocatedBufferSize)
+        ));
+        assert_eq!(dest.image_data(), &[77; 9]);
+
+        let pair = OImage::<YUV422>::new(2, 1, 4, vec![128, 10, 128, 20]).unwrap();
+        let rgb = convert_ref::<_, RGB8>(&pair)?;
+        assert_eq!(rgb.image_data(), &[10, 10, 10, 20, 20, 20]);
+        Ok(())
     }
 }
