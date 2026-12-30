@@ -42,6 +42,14 @@ pub enum Error {
     UnimplementedRoiWidthConversion,
     #[error("ROI size exceeds original image")]
     RoiExceedsOriginal,
+    /// The size of an image does not fit the conversion.
+    ///
+    /// Besides a destination which is too small, or whose width or height
+    /// differs from that of the source, this is returned for a size which the
+    /// pixel format cannot represent: an odd width of a YUV422 source, and an
+    /// odd width or height of an NV12 destination. Version 0.2 is planned to
+    /// have separate errors for these (see `docs/planned-breaking-changes.md`
+    /// in the repository).
     #[error("invalid allocated buffer size")]
     InvalidAllocatedBufferSize,
     #[error("invalid allocated buffer stride")]
@@ -193,6 +201,7 @@ fn yuv422_into_rgb(
 
     // A UYVY group always describes two pixels.
     if !src_yuv422.width().is_multiple_of(2) {
+        // TODO(0.2): a dedicated error, see docs/planned-breaking-changes.md.
         return Err(Error::InvalidAllocatedBufferSize);
     }
 
@@ -244,6 +253,7 @@ where
     // Expand UYVY pairs directly to avoid clipping and rounding through RGB.
     if pixel_format::<FMT>()? == PixFmt::YUV422 {
         if !w.is_multiple_of(2) {
+            // TODO(0.2): a dedicated error, see docs/planned-breaking-changes.md.
             return Err(Error::InvalidAllocatedBufferSize);
         }
         for (src, dst) in frame.rowchunks_exact().zip(dest.rowchunks_exact_mut()) {
@@ -964,6 +974,7 @@ where
 
     // Each interleaved chroma pair covers one complete 2x2 block.
     if !frame.width().is_multiple_of(2) || !frame.height().is_multiple_of(2) {
+        // TODO(0.2): a dedicated error, see docs/planned-breaking-changes.md.
         return Err(Error::InvalidAllocatedBufferSize);
     }
     // Check support through the same conversion path even if there are no
