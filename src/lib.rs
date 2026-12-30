@@ -470,11 +470,15 @@ where
     Ok(CowImage::Owned(dest))
 }
 
-/// Force interpretation of data from frame into another pixel_format.
+/// Reinterpret the owned buffer as `FMT2` without converting any pixels.
+/// The dimensions and stride are preserved. For a borrowed view, see
+/// [`force_pixel_format_ref`].
 ///
-/// This moves the data and does not perform conversion of the underlying data,
-/// but rather changes only the rust type. See [force_pixel_format_ref] for a
-/// function which makes a view of the original data.
+/// # Panics
+///
+/// Panics if `FMT2` is unknown to `machine-vision-formats` or if the stride,
+/// dimensions, or buffer length are invalid for `FMT2`. For a fallible pixel
+/// conversion, use [`convert_owned`].
 pub fn force_pixel_format<FRAME, FMT1, FMT2>(frame: FRAME) -> impl OwnedImageStride<FMT2>
 where
     FRAME: OwnedImageStride<FMT1>,
@@ -488,12 +492,15 @@ where
     OImage::new(width, height, stride, image_data).unwrap()
 }
 
-/// Force interpretation of data from frame into another pixel_format.
+/// Borrow the buffer as `FMT2` without converting any pixels.
+/// The dimensions and stride are preserved. For the owned equivalent, see
+/// [`force_pixel_format`].
 ///
-/// This makes a view of the original data and does not perform conversion of
-/// the underlying data, but rather changes only the rust type. See
-/// [force_pixel_format] for a function which consumes the original data and
-/// moves it into the output.
+/// # Panics
+///
+/// Panics if `FMT2` is unknown to `machine-vision-formats` or if the stride,
+/// dimensions, or buffer length are invalid for `FMT2`. For a fallible pixel
+/// conversion, use [`convert_ref`].
 pub fn force_pixel_format_ref<FMT1, FMT2>(frame: &dyn HasRowChunksExact<FMT1>) -> ImageRef<'_, FMT2>
 where
     FMT2: PixelFormat,
